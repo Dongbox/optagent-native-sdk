@@ -361,6 +361,10 @@ def _configure_command(
             f"-DCMAKE_BUILD_TYPE={configuration}",
         ]
         options = json.loads((ROOT / "cmake/openblas-options.json").read_text())
+        if platform.system() == "Linux" and platform.machine() == "x86_64":
+            # OpenBLAS can compile the shared ZEN dispatch path with AVX-512
+            # when the producer CPU has it. Older Zen CPUs use that path too.
+            options["NO_AVX512"] = "ON"
         configure += [f"-D{key}={value}" for key, value in options.items()]
         if os.name == "nt":
             compiler = shutil.which("clang-cl")
