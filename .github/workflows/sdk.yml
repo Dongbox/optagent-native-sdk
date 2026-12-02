@@ -72,6 +72,7 @@ jobs:
           docker run --rm --platform linux/amd64 -v "$PWD:/workspace" -e LINKAGE -e CONFIGURATION optagent-sdk-tools bash -lc '
             export PATH=/opt/python/cp312-cp312/bin:$PATH
             set -euo pipefail
+            git config --global --add safe.directory /workspace
             python -m unittest discover -s tests -p "test_*.py"
             if [[ "$CONFIGURATION" == Debug ]]; then abi=debug; else abi=release; fi
             python sdk.py build --cache build/cache --prefix build/install --profile "linux-x86_64-manylinux2014-$abi" --linkage "$LINKAGE" --configuration "$CONFIGURATION" --jobs 4

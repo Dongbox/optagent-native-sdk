@@ -24,7 +24,11 @@
     "highs": {
       "repository": "https://github.com/Dongbox/HiGHS.git",
       "revision": "75eef419570f1d8d8c70ae82713fd58597bcf0b8",
-      "directory": "highs"
+      "directory": "highs",
+      "patches": [
+        "patches/highs-1.15.1-cg-scalars.patch",
+        "patches/highs-1.15.1-mip-primal-root-opt.patch"
+      ]
     },
     "cpsat": {
       "repository": "https://github.com/Dongbox/or-tools.git",

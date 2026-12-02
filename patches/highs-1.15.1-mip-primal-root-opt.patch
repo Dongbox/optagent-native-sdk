@@ -1,0 +1,380 @@
+diff --git a/highs/mip/HighsMipSolverData.cpp b/highs/mip/HighsMipSolverData.cpp
+index 951f929..529af55 100644
+--- a/highs/mip/HighsMipSolverData.cpp
++++ b/highs/mip/HighsMipSolverData.cpp
+@@ -408,6 +408,131 @@ HighsModelStatus HighsMipSolverData::trivialHeuristics() {
+   return HighsModelStatus::kNotset;
+ }
+ 
++HighsModelStatus HighsMipSolverData::trivialLpHeuristics(
++    HighsMipWorker& worker) {
++  if (continuous_cols.empty() || integer_cols.empty() || !incumbent.empty())
++    return HighsModelStatus::kNotset;
++  if (mipsolver.submip) return HighsModelStatus::kNotset;
++
++  const HighsDomain& globaldom = worker.getGlobalDomain();
++  const HighsInt num_int = static_cast<HighsInt>(integer_cols.size());
++  bool all_zero_valid = true;
++  bool all_lower_zero = true;
++  bool all_boxed = true;
++  for (HighsInt iCol : integer_cols) {
++    double lb = std::ceil(globaldom.col_lower_[iCol] - feastol);
++    double ub = std::floor(globaldom.col_upper_[iCol] + feastol);
++    if (lb > ub) return HighsModelStatus::kNotset;
++    if (lb > 0.0 || ub < 0.0) all_zero_valid = false;
++    if (lb != 0.0) all_lower_zero = false;
++    if (lb <= -kHighsInf || ub >= kHighsInf) all_boxed = false;
++  }
++
++  const int sources[4] = {kSolutionSourceTrivialZ, kSolutionSourceTrivialL,
++                          kSolutionSourceTrivialP, kSolutionSourceZiRound};
++  std::vector<HighsInt> lp_order;
++  for (int mode = 0; mode < 4; ++mode) {
++    if (mode == 0 && !all_zero_valid) continue;
++    if (mode == 1 && all_lower_zero && all_zero_valid) continue;
++    if (mode == 2 && !all_boxed) continue;
++    if (mode == 3) {
++      if (firstlpsol.size() != static_cast<size_t>(mipsolver.numCol()))
++        continue;
++      lp_order = integer_cols;
++      pdqsort(lp_order.begin(), lp_order.end(), [&](HighsInt a, HighsInt b) {
++        double fa = std::abs(firstlpsol[a] - std::floor(firstlpsol[a] + 0.5));
++        double fb = std::abs(firstlpsol[b] - std::floor(firstlpsol[b] + 0.5));
++        if (fa != fb) return fa < fb;
++        return a < b;
++      });
++    }
++    if (mipsolver.timer_.read() > mipsolver.options_mip_->time_limit) break;
++
++    HighsDomain localdom = globaldom;
++    bool domain_feasible = true;
++    HighsInt num_unfixed = 0;
++    for (HighsInt idx = 0; idx < num_int; ++idx) {
++      HighsInt iCol = (mode == 3) ? lp_order[idx] : integer_cols[idx];
++      if (localdom.isFixed(iCol)) continue;
++      double lb = std::ceil(localdom.col_lower_[iCol] - feastol);
++      double ub = std::floor(localdom.col_upper_[iCol] + feastol);
++      if (lb > ub) {
++        domain_feasible = false;
++        break;
++      }
++      double val = lb;
++      if (mode == 0) {
++        val = 0.0;
++      } else if (mode == 1) {
++        val = lb;
++      } else if (mode == 2) {
++        val = (uplocks[iCol] >= downlocks[iCol]) ? lb : ub;
++      } else {
++        val = std::floor(firstlpsol[iCol] + 0.5);
++      }
++      val = std::min(ub, std::max(lb, val));
++      localdom.fixCol(iCol, val, HighsDomain::Reason::branching());
++      if (!localdom.infeasible()) localdom.propagate();
++      if (localdom.infeasible()) {
++        // Backtrack this single fixing and try the opposite bound if distinct.
++        localdom.backtrack();
++        double alt = (val == lb) ? ub : lb;
++        if (alt != val && alt >= localdom.col_lower_[iCol] - feastol &&
++            alt <= localdom.col_upper_[iCol] + feastol) {
++          localdom.fixCol(iCol, alt, HighsDomain::Reason::branching());
++          if (!localdom.infeasible()) localdom.propagate();
++        }
++        if (localdom.infeasible()) {
++          if (mode == 3) {
++            localdom.backtrack();
++            ++num_unfixed;
++            continue;
++          }
++          domain_feasible = false;
++          break;
++        }
++      }
++    }
++    if (!domain_feasible) continue;
++
++    HighsLpRelaxation lprelax(mipsolver);
++    lprelax.setMipWorker(worker);
++    lprelax.setProfiling(mipsolver.profiling_);
++    lprelax.loadModel();
++    lprelax.setIterationLimit(
++        std::max(int64_t{10000}, 2 * firstrootlpiters));
++    lprelax.getLpSolver().changeColsBounds(0, mipsolver.numCol() - 1,
++                                           localdom.col_lower_.data(),
++                                           localdom.col_upper_.data());
++    if (!mipsolver.options_mip_->mip_root_presolve_only) {
++      lprelax.getLpSolver().setOptionValue("presolve", kHighsOnString);
++    } else if (firstrootbasis.valid) {
++      lprelax.getLpSolver().setBasis(firstrootbasis,
++                                     "HighsMipSolverData::trivialLpHeuristics");
++    }
++    HighsLpRelaxation::Status st = lprelax.resolveLp();
++    worker.getHeurLpIterations() += lprelax.getNumLpIterations();
++    if (lprelax.unscaledPrimalFeasible(st)) {
++      const auto& lp_sol = lprelax.getLpSolver().getSolution().col_value;
++      if (num_unfixed > 0) {
++        if (!heuristics.tryRoundedPoint(worker, lp_sol, sources[mode]) &&
++            mode == 3 && num_unfixed <= 20000) {
++          double fix_rate =
++              1.0 - static_cast<double>(num_unfixed) /
++                        std::max(HighsInt{1}, num_int);
++          heuristics.solveSubMip(worker, *mipsolver.model_, firstrootbasis,
++                                 fix_rate, localdom.col_lower_,
++                                 localdom.col_upper_, 50, 50, 12, 8.0);
++        }
++      } else {
++        heuristics.trySolution(lp_sol, sources[mode], worker);
++      }
++    }
++  }
++  heuristics.flushStatistics(mipsolver, worker);
++  return HighsModelStatus::kNotset;
++}
++
+ void HighsMipSolverData::startAnalyticCenterComputation(
+     const highs::parallel::TaskGroup& taskGroup) {
+   taskGroup.spawn([&]() {
+@@ -1962,7 +2087,12 @@ static void clockOff(HighsProfiling* profiling) {
+ }
+ 
+ void HighsMipSolverData::evaluateRootNode(HighsMipWorker& worker) {
+-  const bool compute_analytic_centre = true;
++  const double tl = mipsolver.options_mip_->time_limit;
++  const bool tight_proof_mode =
++      (!mipsolver.submip && tl >= 300.0 &&
++       mipsolver.options_mip_->mip_rel_gap <= 0.01);
++  const bool compute_analytic_centre =
++      (mipsolver.numCol() <= 50000 || tight_proof_mode);
+   if (!compute_analytic_centre) printf("NOT COMPUTING ANALYTIC CENTRE!\n");
+   HighsInt maxSepaRounds = mipsolver.submip ? 5 : kHighsIInf;
+   if (numRestarts == 0)
+@@ -2083,6 +2213,10 @@ restart:
+   last_disptime = -kHighsInf;
+   disptime = 0;
+ 
++  if (incumbent.empty() && numRestarts == 0) {
++    trivialLpHeuristics(worker);
++  }
++
+   if (mipsolver.options_mip_->mip_heuristic_run_zi_round)
+     heuristics.ziRound(worker, firstlpsol);
+   profiling->start(kMipClockRandomizedRounding);
+@@ -2123,6 +2257,15 @@ restart:
+     }
+   }
+ 
++  if (incumbent.empty() && !mipsolver.submip && mipsolver.numRow() > 100000 &&
++      mipsolver.options_mip_->mip_heuristic_run_rens) {
++    profiling->start(kMipClockRootHeuristicsRens);
++    heuristics.RENS(worker, firstlpsol);
++    profiling->stop(kMipClockRootHeuristicsRens);
++    heuristics.flushStatistics(mipsolver, worker);
++    if (checkLimits()) return clockOff(profiling);
++  }
++
+   // begin separation
+   if (profiling->mip_) {
+     highsLogUser(mipsolver.options_mip_->log_options, HighsLogType::kInfo,
+@@ -2141,6 +2284,14 @@ restart:
+   HighsInt nseparounds = 0;
+   HighsSeparation sepa(worker);
+   sepa.setLpRelaxation(&getLp());
++  const double sepa_start_time = mipsolver.timer_.read();
++  const double max_sepa_time =
++      mipsolver.submip
++          ? kHighsInf
++          : (tight_proof_mode ? std::min(45.0, 0.20 * tl)
++                              : std::min(12.0, 0.20 * tl));
++  double prev_sepa_bound = firstlpsolobj;
++  HighsInt low_gain_rounds = 0;
+ 
+   while (getLp().scaledOptimal(status) &&
+          !getLp().getFractionalIntegers().empty() && stall < 3) {
+@@ -2152,6 +2303,21 @@ restart:
+     }
+ 
+     if (nseparounds == maxSepaRounds) break;
++    const double sepa_elapsed = mipsolver.timer_.read() - sepa_start_time;
++    if (!mipsolver.submip && sepa_elapsed >= max_sepa_time) break;
++    if (tight_proof_mode && sepa_elapsed >= 12.0 && nseparounds >= 2) {
++      const double cur_bound = getLp().getObjective();
++      const double rel_gain =
++          (cur_bound - prev_sepa_bound) /
++          std::max(1.0, std::abs(prev_sepa_bound));
++      if (rel_gain < 5e-4) {
++        ++low_gain_rounds;
++        if (low_gain_rounds >= 3) break;
++      } else {
++        low_gain_rounds = 0;
++      }
++      prev_sepa_bound = cur_bound;
++    }
+ 
+     removeFixedIndices();
+ 
+@@ -2177,7 +2343,8 @@ restart:
+       return clockOff(profiling);
+     }
+     if (nseparounds >= 5 && !mipsolver.submip && !analyticCenterComputed &&
+-        compute_analytic_centre) {
++        compute_analytic_centre &&
++        mipsolver.timer_.read() - sepa_start_time < max_sepa_time) {
+       if (checkLimits()) {
+         profiling->stop(kMipClockRootSeparation);
+         return clockOff(profiling);
+@@ -2419,6 +2586,43 @@ restart:
+       return clockOff(profiling);
+   } while (false);
+ 
++  if (!mipsolver.submip && numRestarts == 0 && !incumbent.empty() &&
++      !tight_proof_mode && tl >= 120.0 && getLp().scaledOptimal(status) &&
++      !getLp().getFractionalIntegers().empty()) {
++    const double cur_gap =
++        (upper_bound - lower_bound) / std::max(1.0, std::abs(upper_bound));
++    if (cur_gap > std::max(0.05, mipsolver.options_mip_->mip_rel_gap * 1.5)) {
++      const double burst_start = mipsolver.timer_.read();
++      const double burst_budget = std::min(15.0, 0.10 * tl);
++      double prev_burst_bound = getLp().getObjective();
++      HighsInt burst_low_gain = 0;
++      for (HighsInt r = 0; r < 6; ++r) {
++        if (checkLimits()) return clockOff(profiling);
++        if (mipsolver.timer_.read() - burst_start >= burst_budget) break;
++        HighsInt ncuts = 0;
++        profiling->start(kMipClockRootSeparationRound3);
++        const bool inf_res = rootSeparationRound(worker, sepa, ncuts, status);
++        profiling->stop(kMipClockRootSeparationRound3);
++        if (inf_res) return clockOff(profiling);
++        ++nseparounds;
++        printDisplayLine();
++        if (ncuts == 0 || !getLp().scaledOptimal(status) ||
++            getLp().getFractionalIntegers().empty())
++          break;
++        const double cur_b = getLp().getObjective();
++        const double gain =
++            (cur_b - prev_burst_bound) /
++            std::max(1.0, std::abs(prev_burst_bound));
++        if (gain < 5e-4) {
++          if (++burst_low_gain >= 2) break;
++        } else {
++          burst_low_gain = 0;
++        }
++        prev_burst_bound = cur_b;
++      }
++    }
++  }
++
+   profiling->stop(kMipClockEvaluateRootNode1);
+   profiling->start(kMipClockEvaluateRootNode2);
+   if (lower_bound > upper_limit) {
+diff --git a/highs/mip/HighsMipSolverData.h b/highs/mip/HighsMipSolverData.h
+index 12a2351..1c497e6 100644
+--- a/highs/mip/HighsMipSolverData.h
++++ b/highs/mip/HighsMipSolverData.h
+@@ -164,6 +164,7 @@ struct HighsMipSolverData {
+   bool solutionRowFeasible(const std::vector<double>& solution) const;
+   HighsModelStatus feasibilityJump();
+   HighsModelStatus trivialHeuristics();
++  HighsModelStatus trivialLpHeuristics(HighsMipWorker& worker);
+ 
+   void startAnalyticCenterComputation(
+       const highs::parallel::TaskGroup& taskGroup);
+diff --git a/highs/mip/HighsPrimalHeuristics.cpp b/highs/mip/HighsPrimalHeuristics.cpp
+index 1406113..b6297e2 100644
+--- a/highs/mip/HighsPrimalHeuristics.cpp
++++ b/highs/mip/HighsPrimalHeuristics.cpp
+@@ -1597,6 +1597,12 @@ void HighsPrimalHeuristics::feasibilityPump(HighsMipWorker& worker) {
+ 
+   std::vector<HighsInt> mask(mipsolver.numCol(), 1);
+   std::vector<double> cost(mipsolver.numCol(), 0.0);
++  double max_abs_cost = 0.0;
++  for (HighsInt i = 0; i < mipsolver.numCol(); ++i) {
++    max_abs_cost = std::max(max_abs_cost, std::abs(mipsolver.model_->col_cost_[i]));
++  }
++  const double inv_max_cost = (max_abs_cost > 0.0) ? (1.0 / max_abs_cost) : 0.0;
++  double obj_blend = 0.1;
+ 
+   lprelax.getLpSolver().setOptionValue("simplex_strategy",
+                                        kSimplexStrategyPrimal);
+@@ -1610,33 +1616,53 @@ void HighsPrimalHeuristics::feasibilityPump(HighsMipWorker& worker) {
+     const auto& lpsol = lprelax.getLpSolver().getSolution().col_value;
+     roundedsol = lprelax.getLpSolver().getSolution().col_value;
+ 
+-    std::vector<HighsInt> referencepoint;
+-    referencepoint.reserve(mipsolver.mipdata_->integer_cols.size());
++    std::vector<HighsInt> fp_order = mipsolver.mipdata_->integer_cols;
++    pdqsort(fp_order.begin(), fp_order.end(), [&](HighsInt a, HighsInt b) {
++      double fa = std::abs(lpsol[a] - std::floor(lpsol[a] + 0.5));
++      double fb = std::abs(lpsol[b] - std::floor(lpsol[b] + 0.5));
++      if (fa != fb) return fa < fb;
++      return a < b;
++    });
++
++    std::vector<HighsInt> referencepoint(mipsolver.mipdata_->integer_cols.size(),
++                                         0);
++    std::vector<HighsInt> col_to_pos(mipsolver.numCol(), -1);
++    for (size_t idx = 0; idx < mipsolver.mipdata_->integer_cols.size(); ++idx) {
++      col_to_pos[mipsolver.mipdata_->integer_cols[idx]] =
++          static_cast<HighsInt>(idx);
++    }
+ 
+     HighsDomain localdom = worker.getGlobalDomain();
+-    for (HighsInt i : mipsolver.mipdata_->integer_cols) {
++    for (HighsInt i : fp_order) {
+       assert(mipsolver.isColInteger(i));
++      double lb = localdom.col_lower_[i];
++      double ub = localdom.col_upper_[i];
+       double intval = std::floor(roundedsol[i] + randgen.real(0.4, 0.6));
+-      intval = std::max(intval, localdom.col_lower_[i]);
+-      intval = std::min(intval, localdom.col_upper_[i]);
+-      roundedsol[i] = intval;
+-      referencepoint.push_back((HighsInt)intval);
+-      if (!localdom.infeasible()) {
++      intval = std::max(intval, lb);
++      intval = std::min(intval, ub);
++      if (!localdom.infeasible() && !localdom.isFixed(i)) {
+         localdom.fixCol(i, intval, HighsDomain::Reason::branching());
++        if (!localdom.infeasible()) localdom.propagate();
+         if (localdom.infeasible()) {
+-          localdom.conflictAnalysis(worker.getConflictPool(),
+-                                    worker.getGlobalDomain(),
+-                                    worker.getPseudocost());
+-          continue;
+-        }
+-        localdom.propagate();
+-        if (localdom.infeasible()) {
+-          localdom.conflictAnalysis(worker.getConflictPool(),
+-                                    worker.getGlobalDomain(),
+-                                    worker.getPseudocost());
+-          continue;
++          localdom.backtrack();
++          double alt = (intval > lpsol[i]) ? std::floor(lpsol[i])
++                                           : std::ceil(lpsol[i]);
++          if (alt == intval) alt = (intval == lb) ? ub : lb;
++          alt = std::max(lb, std::min(ub, alt));
++          if (alt != intval) {
++            intval = alt;
++            localdom.fixCol(i, intval, HighsDomain::Reason::branching());
++            if (!localdom.infeasible()) localdom.propagate();
++          }
++          if (localdom.infeasible()) {
++            localdom.backtrack();
++          }
+         }
++      } else if (localdom.isFixed(i)) {
++        intval = localdom.col_lower_[i];
+       }
++      roundedsol[i] = intval;
++      referencepoint[col_to_pos[i]] = (HighsInt)intval;
+     }
+ 
+     bool havecycle = !referencepoints.emplace(referencepoint).second;
+@@ -1679,7 +1705,9 @@ void HighsPrimalHeuristics::feasibilityPump(HighsMipWorker& worker) {
+         cost[i] = -1.0 + randgen.real(-1e-4, 1e-4);
+       else
+         cost[i] = 1.0 + randgen.real(-1e-4, 1e-4);
++      cost[i] += obj_blend * inv_max_cost * mipsolver.model_->col_cost_[i];
+     }
++    obj_blend *= 0.7;
+ 
+     lprelax.getLpSolver().changeColsCost(mask.data(), cost.data());
+     int64_t niters = -lprelax.getNumLpIterations();
