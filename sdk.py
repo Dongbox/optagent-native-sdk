@@ -535,6 +535,11 @@ def _compose(args, lock: dict, modules: dict[str, Path]) -> Path:
                 "linkage": args.linkage,
                 "sanitizer": args.sanitizer,
                 "source_lock": lock,
+                "patches": {
+                    patch: _sha(ROOT / patch)
+                    for source in lock["sources"].values()
+                    for patch in source.get("patches", [])
+                },
                 "producer": args.producer_snapshot,
                 "build_tools": args.build_tools,
                 "modules": records,
